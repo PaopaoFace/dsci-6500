@@ -1,28 +1,40 @@
-# Apex 金融分析公司 · 安全合规框架与实施计划
+# Apex 金融分析公司 · 实施计划（第四部分）
 
-本文承接混合云存储架构设计。第三部分只给出云安全与合规的思路框架。第四部分给出四个实施阶段的任务、目标和核心代码。代码是 Terraform 片段，使用同一套名称，按阶段衔接，不构成一份可以直接 `apply` 的完整仓库。
+实施计划把框架部署在 AWS 混合云架构上：主区域 us-east-1，灾备区域 us-west-2，温备，S3 与 RDS/EBS，Direct Connect 双链路加站点到站点 VPN。
 
-物理专线、账户编号和数据库口令都用变量表示。口令只从 Secrets Manager 注入，不写进本文。
+## 2. 实施前提
 
-## 1. 实施所继承的决定
+**表 1** 账户
 
-| 项目 | 决定 |
-| --- | --- |
-| 平台 | 只使用 AWS。主区域 `us-east-1`，灾备区域 `us-west-2` |
-| 容灾级别 | 温备。灾备计算约为主区域的 20%，数据保留完整副本 |
-| 恢复指标 | RTO < 1 小时，RPO < 15 分钟 |
-| 对象存储 | S3。版本控制、SSE-KMS、阻止公共访问。审计桶启用 Object Lock |
-| 复制 | S3 跨区域复制加复制时间控制。删除标记不复制 |
-| 交易库 | RDS for MySQL，Multi-AZ，存储为 io2 Block Express。灾备区域保留跨区域只读副本 |
-| 应用 | EKS。容器无状态，业务数据只在 RDS 和 S3 |
-| 身份 | IAM Identity Center 联合本地 Active Directory。人员不使用长期访问密钥 |
-| 网络 | Direct Connect 经 Direct Connect Gateway 接入两端的 Transit Gateway。站点到站点 VPN 作备份 |
-| 流量切换 | Route 53 故障转移。数据库提升和集群扩容由运行手册执行 |
-| 本地网段 | `192.168.0.0/16`，迁移期继续运行遗留库、HSM 和 Active Directory |
 
-账户分为网络、生产、灾备、日志、备份五个。生产 VPC `10.20.0.0/16`，检查 VPC `10.30.0.0/16`，灾备 VPC `10.40.0.0/16`。每个业务 VPC 跨 3 个可用区，子网分为公有、应用私有、数据三层。
+| 账户      | 放置的资源                                                   |
+| ------- | ------------------------------------------------------- |
+| 管理账户    | Organizations、IAM Identity Center、服务控制策略、组织级 CloudTrail |
+| 生产账户    | 主区域和灾备区域的网络、S3、RDS、EKS、ECR、DataSync、DMS、主区域和灾备区域保管库     |
+| 日志账户    | 审计桶，创建时启用 Object Lock                                   |
+| 备份账户    | 每月长期保管库，合规模式锁定                                          |
+| 开发与测试账户 | 开发人员的唯一工作位置，不含生产数据                                      |
 
-资源统一打这些标签：`Project=apex`、`Environment`、`DataClassification`（`internal`、`confidential`、`restricted`）、`Compliance`（`pci`、`gdpr`、`hipaa` 或其组合）、`Backup=daily`。
+
+服务控制策略在跟踪开始记录之后再挂上：生产账户只允许 us-east-1 和 us-west-2，并拒绝停止 CloudTrail、关闭存储加密、关闭备份。开发账户不能访问生产桶。
+
+**表 2** 网络与标识参数
+
+
+| 参数                         | 取值                                                         |
+| -------------------------- | ---------------------------------------------------------- |
+| 主区域 / 灾备区域                 | us-east-1 / us-west-2                                      |
+| 生产 VPC / 检查 VPC / 灾备 VPC   | 10.20.0.0/16 / 10.30.0.0/16 / 10.40.0.0/16                 |
+| 本地网段                       | 192.168.0.0/16，实施前做一次地址冲突检查                                |
+| 生产子网                       | 每个可用区一组：公有 /24、Transit Gateway 附着 /28、应用 /22、数据 /24        |
+| Transit Gateway ASN        | 主区域 64512，灾备区域 64513                                       |
+| Direct Connect Gateway ASN | 64514                                                      |
+| 本地 BGP ASN                 | 以交付单为准，且不同于上述三个 ASN                                        |
+| 文档桶 / 支付桶                  | `apex-docs-<生产账户>`，`apex-pay-<生产账户>`；灾备区域各有一只同名副本桶         |
+| 密钥                         | `apex-data`、`apex-pci`、`apex-audit`，均为多区域密钥，自动轮换，灾备区域有副本密钥 |
+
+
+本地 ASN、专线 VLAN 和互联地址来自运营商交付单，不写进代码默认值。应用保持无状态，业务数据只进 RDS 和 S3。灾备 EKS 按生产节点组期望容量的 20% 常驻。
 
 ```mermaid
 flowchart LR
@@ -31,310 +43,46 @@ flowchart LR
   P3 --> P4[阶段四 灾难恢复与测试]
 ```
 
-后一阶段的入口条件就是前一阶段的出口条件。网络路径没有验收，不迁数据。校验和没有通过，不把生产读写切到云上。审计和加密没有启用，不做区域切换演练。
 
-## 2. 第三部分 · 云安全与合规架构（思路框架）
 
-本节说明控制要落在哪里，以及它和哪个合规主题对应。具体资源在第四部分第三阶段创建。
+## 3. 阶段一 · 网络与基础设施
 
-### 2.1 身份与访问
+**目标。** 主区域和灾备区域的网络可以转发，本地有两条专线和一条 VPN 备份，数据子网没有互联网默认路由。加密密钥、审计桶和组织级跟踪先于任何业务数据存在。
 
-人员走 IAM Identity Center 权限集，应用走 IAM 角色的临时凭证，资源侧再用桶策略、密钥策略和服务控制策略兜底。权限集按岗位划分，属性标签决定同岗位的人能碰到哪一类数据。
+**入口。** 五个账户已加入组织。两条不同接入点的 Direct Connect 已交付。本地网段、BGP ASN 和专线互联地址已确认，且与云侧 ASN 不冲突。
 
-| 角色 | 权限范围 | MFA |
-| --- | --- | --- |
-| 平台管理员 | 网络与计算。不能读取业务数据，不能删除备份 | FIDO2 硬件密钥 |
-| 数据库管理员 | 数据库运维。连接生产库需要限时审批 | FIDO2 硬件密钥 |
-| 安全审计员 | 全账户只读，包含日志和合规报告 | 软件 MFA |
-| 备份操作员 | 发起备份和恢复。不能修改保管库锁定 | 软件 MFA |
-| 开发人员 | 仅开发和测试账户 | 软件 MFA |
-| 分析师 | 只读 `analytics/` 前缀中已脱敏的数据集。不能读取 `restricted/` 和 `pci/`，不能导出生产库 | 软件 MFA |
+**表 3** 阶段一任务
 
-分析师是这一部分补上的岗位。分析负载不直接查询交易库，只读数据管道写入分析前缀的结果。
 
-ABAC 使用三个条件键。`aws:PrincipalTag/Environment` 必须等于资源标签 `Environment`。`DataClassification=restricted` 的对象还要求主体标签 `DataClassification=restricted`。缺少标签的主体和对象都拒绝，避免“没打标签就放开”。
+| 编号  | 任务                                                | 完成时的状态                                                                               |
+| --- | ------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| 1.1 | 审计桶、三把多区域密钥及其灾备副本                                 | 审计桶在创建时已启用 Object Lock 和版本控制，默认加密为 `apex-audit`。`apex-audit` 的密钥策略允许 CloudTrail 加密日志 |
+| 1.2 | 组织级 CloudTrail，随后挂上区域和加密相关的服务控制策略                 | 跟踪为多区域、开启日志文件校验。审计桶策略允许 CloudTrail 写入。策略拒绝停止跟踪和在两个批准区域之外创建资源                         |
+| 1.3 | 生产、检查、灾备三套 VPC，公有、附着、应用、数据四层子网                    | 数据子网路由表只有本地路由、到本地网段的 Transit Gateway 路由，以及 S3 网关端点                                   |
+| 1.4 | 检查 VPC 中的 Network Firewall，Transit Gateway 开启设备模式 | 应用子网的 `0.0.0.0/0` 进入检查 VPC。防火墙先放行迁移所需的 443、DNS 和 DMS 到本地数据库的流量，并记录全部流日志              |
+| 1.5 | Direct Connect Gateway、两条传输虚拟接口、站点到站点 VPN         | 两条专线的 BGP 均为已建立。VPN 使用 IKEv2 和 AES256，宣告团体属性 `7224:7100`；专线宣告 `7224:7300`            |
+| 1.6 | 两个区域的应用负载均衡、WAF、公有托管区                             | 监听使用同时支持 TLS 1.2 和 TLS 1.3 的策略。托管区已创建，故障转移记录尚未启用                                     |
+| 1.7 | KMS、S3、ECR、SSM、CloudWatch Logs 的接口端点或网关端点         | 数据子网访问 S3 和 KMS 不经过 NAT                                                              |
 
-下面是分析师权限集里的条件示意，不是完整策略：
 
-```json
-{
-  "Effect": "Allow",
-  "Action": ["s3:GetObject"],
-  "Resource": "arn:aws:s3:::apex-prod-data/analytics/*",
-  "Condition": {
-    "StringEquals": {
-      "aws:PrincipalTag/Role": "analyst",
-      "s3:ExistingObjectTag/DataClassification": "confidential"
-    },
-    "Bool": { "aws:MultiFactorAuthPresent": "true" }
-  }
-}
-```
+对外监听同时接受 TLS 1.2 和 TLS 1.3。PCI DSS 接受 TLS 1.2 及以上，合作方和旧客户端仍会协商 TLS 1.2。桶策略和数据库参数拒绝不加密的连接。
 
-同一权限集里用一条显式 `Deny` 覆盖 `restricted/`、`pci/` 前缀，以及 `s3:GetObject` 以外的写操作。服务控制策略在组织根上禁止关闭 CloudTrail、关闭加密，以及在 `us-east-1` 和 `us-west-2` 之外创建资源。根账户启用 MFA 后封存。
+专线与 VPN 的优先级在本地路由器上设置。发往 AWS 的路由里，专线带团体属性 `7224:7300`，VPN 带 `7224:7100`，专线恢复后回程流量回到专线。两台 Transit Gateway 都关联到同一个 Direct Connect Gateway，本地因此能到达主区域和灾备区域。区域之间的对象、数据库和镜像复制走服务自己的骨干网。
 
-### 2.2 加密与密钥
+管理入口不经过公网负载均衡，只从本地网段经专线进入。公网负载均衡只承接应用流量，并套用 WAF 托管规则。
 
-静态数据使用 AES-256，由 KMS 托管密钥实现。传输使用 TLS 1.3：外部负载均衡器只开放 TLS 1.3 策略，桶策略拒绝非 TLS 请求，RDS 参数组强制加密连接。
-
-密钥按数据类别分开，不共用一把通用密钥。主密钥创建在 `us-east-1` 并设为多区域密钥，灾备区域放副本密钥，这样跨区域复制的对象和快照可以在灾备区域直接解密。
-
-| 密钥 | 保护的数据 | 轮换 | 谁能使用 |
-| --- | --- | --- | --- |
-| `apex-data` | 内部文档、分析数据集 | 每年自动轮换 | 对应应用角色、复制角色 |
-| `apex-pci` | 支付卡相关对象和交易库 | 每年自动轮换 | 支付应用角色、数据库管理员的限时角色 |
-| `apex-audit` | CloudTrail、Config、访问日志 | 每年自动轮换 | 日志投递服务、安全审计员只读 |
-
-密钥策略只允许本账户管理员做密钥治理，不允许业务角色执行 `kms:ScheduleKeyDeletion` 或 `kms:DisableKey`。禁用和删除由安全审批流程单独授权。
-
-### 2.3 合规自动化
-
-Apex 同时碰到三类要求：持卡人数据对应 PCI DSS，客户个人数据对应 GDPR，健康支付相关记录对应 HIPAA 安全规则。合规不靠定期人工抽查，而靠 AWS Config 对资源持续评估。规则失败时进入 Security Hub，由安全审计员处理。
-
-| 控制 | Config 规则 | 对应的合规关注点 |
-| --- | --- | --- |
-| 对象存储必须加密 | `S3_BUCKET_SERVER_SIDE_ENCRYPTION_ENABLED` | PCI DSS 要求 3；HIPAA 164.312(a)(2)(iv)；GDPR 第 32 条 |
-| 桶不得公共读 | `S3_BUCKET_PUBLIC_READ_PROHIBITED` | PCI DSS 要求 7；GDPR 第 32 条 |
-| 卷和数据库存储加密 | `ENCRYPTED_VOLUMES`、`RDS_STORAGE_ENCRYPTED` | PCI DSS 要求 3；HIPAA 164.312(a)(2)(iv) |
-| 组织级操作日志开启 | `CLOUD_TRAIL_ENABLED`、`MULTI_REGION_CLOUD_TRAIL_ENABLED` | PCI DSS 要求 10；HIPAA 164.312(b) |
-| 日志桶保留并阻止删除 | 自定义规则检查 Object Lock | PCI DSS 要求 10；GDPR 第 5 条第 1 款第 (e) 项的保存期限 |
-| 安全组不得对全世界开放管理端口 | `VPC_SG_OPEN_ONLY_TO_AUTHORIZED_PORTS` | PCI DSS 要求 1 的网络分段 |
-| 数据保留到期删除 | S3 生命周期，由 Config 检查策略是否存在 | GDPR 第 5 条第 1 款第 (e) 项、第 17 条 |
-
-日志保留和对象生命周期是“保存够期”和“到期能删”两件事。审计日志在保留期内由 Object Lock 禁止删除。交易文档按 7 年生命周期到期删除，不放进合规模式的对象锁，否则锁定期会挡住到期删除。
-
-### 2.4 威胁检测与响应
-
-检测链是 GuardDuty、Security Hub 和 EventBridge。GuardDuty 覆盖 CloudTrail 管理事件、S3 数据事件、EKS 审计日志和 EBS 恶意软件扫描。发现项汇入 Security Hub，严重度大于或等于 7 的发现项触发 Lambda。
-
-Lambda 只做隔离，不做取证以外的变更：把涉事实例的安全组换成只允许安全运维网段的隔离组，向安全通知主题发消息，并在 Security Hub 里把工作流状态改为 `NOTIFIED`。它不删除数据，不关闭密钥，不修改备份保管库。密钥禁用和保管库操作仍由安全审计员按审批执行。
-
-误报由 Security Hub 的工作流抑制。同一资源在抑制窗口内不重复隔离。
-
-### 2.5 框架到实施的边界
-
-第二节到此为止。角色、密钥、Config 规则和告警链的具体 Terraform 在阶段三。阶段三不重新选择服务，只把本节的控制落到资源上。
-
-## 3. 第四部分 · 实施计划
-
-四个阶段共用下面这组变量。后面的片段默认这些名字已经存在。
+数据子网是这一阶段的路由样例。这张路由表故意没有 `0.0.0.0/0`。
 
 ```hcl
-terraform {
-  required_version = ">= 1.6.0"
-  required_providers {
-    aws = {
-      source  = "hashicorp/aws"
-      version = ">= 5.40.0"
-    }
-  }
-}
-
-variable "primary_region" {
-  type    = string
-  default = "us-east-1"
-}
-
-variable "dr_region" {
-  type    = string
-  default = "us-west-2"
-}
-
-variable "prod_account_id" { type = string }
-variable "dr_account_id" { type = string }
-variable "log_account_id" { type = string }
-variable "backup_account_id" { type = string }
-
-variable "onprem_cidr" {
-  type    = string
-  default = "192.168.0.0/16"
-}
-
-variable "dx_connection_id" {
-  type        = string
-  description = "已开通的 Direct Connect 连接 ID"
-}
-
-variable "onprem_bgp_asn" { type = number }
-variable "onprem_vpn_ip" { type = string }
-variable "dx_vlan" { type = number }
-variable "dx_customer_address" { type = string }
-variable "dx_amazon_address" { type = string }
-variable "acm_certificate_arn" { type = string }
-variable "onprem_nfs_host" { type = string }
-variable "datasync_agent_arn" { type = string }
-variable "security_ops_cidr" { type = string }
-variable "security_alert_topic_arn" { type = string }
-
-variable "onprem_mysql_host" { type = string }
-variable "onprem_mysql_user" { type = string }
-variable "onprem_mysql_password" {
-  type      = string
-  sensitive = true
-}
-variable "rds_admin_user" { type = string }
-variable "rds_admin_password" {
-  type      = string
-  sensitive = true
-}
-
-provider "aws" {
-  region = var.primary_region
-}
-
-provider "aws" {
-  alias  = "dr"
-  region = var.dr_region
-}
-
-locals {
-  tags = {
-    Project     = "apex"
-    Environment = "prod"
-    Backup      = "daily"
-  }
-  prod_azs      = ["us-east-1a", "us-east-1b", "us-east-1c"]
-  public_cidrs  = ["10.20.0.0/24", "10.20.1.0/24", "10.20.2.0/24"]
-  app_cidrs     = ["10.20.16.0/22", "10.20.20.0/22", "10.20.24.0/22"]
-  data_cidrs    = ["10.20.32.0/24", "10.20.33.0/24", "10.20.34.0/24"]
-  data_bucket   = "apex-prod-data-${var.prod_account_id}"
-  dr_bucket     = "apex-dr-data-${var.dr_account_id}"
-  audit_bucket  = "apex-audit-logs-${var.log_account_id}"
-}
-```
-
-### 3.1 阶段一 · 网络与基础设施
-
-**目标。** 主区域和灾备区域的网络成型，本地数据中心有一条专线和一条 VPN 备份，应用入口有负载均衡和可切换的 DNS。数据子网没有通往互联网的默认路由。
-
-**入口。** 五个账户已加入组织。Direct Connect 连接已经由运营商交付，连接 ID 已知。本地网段和 BGP ASN 已确认。
-
-| 编号 | 任务 | 完成时的状态 |
-| --- | --- | --- |
-| 1.1 | 生产 VPC、三层子网、公网入口和数据子网路由 | 数据路由表只有本地路由、本地网段的 Transit Gateway 路由和 S3 网关端点 |
-| 1.2 | 检查 VPC 与 Network Firewall | 跨 VPC 流量的防火墙策略已关联 |
-| 1.3 | 两台 Transit Gateway 及跨区域对等 | 生产、检查、灾备三个 VPC 都挂到本区域的网关 |
-| 1.4 | Direct Connect Gateway 与传输虚拟接口 | 本地前缀可以经专线到达三个 VPC 网段 |
-| 1.5 | 站点到站点 VPN | 专线撤回后，本地前缀仍经 VPN 到达生产 Transit Gateway |
-| 1.6 | S3、KMS 等端点 | 数据子网访问 S3 和 KMS 不经过 NAT |
-| 1.7 | 应用负载均衡与 Route 53 故障转移 | `app.apex.example.com` 有 PRIMARY 和 SECONDARY 两条别名记录 |
-
-**出口。** 数据子网路由表不存在 `0.0.0.0/0` 指向互联网网关或 NAT。专线和 VPN 的 BGP 会话都为已建立。两条故障转移记录都指向对应区域的负载均衡器，并开启目标健康检查。
-
-生产 VPC 和三层路由：
-
-```hcl
-resource "aws_vpc" "prod" {
-  cidr_block           = "10.20.0.0/16"
-  enable_dns_support   = true
-  enable_dns_hostnames = true
-  tags                 = merge(local.tags, { Name = "apex-prod" })
-}
-
-resource "aws_internet_gateway" "prod" {
-  vpc_id = aws_vpc.prod.id
-  tags   = merge(local.tags, { Name = "apex-prod" })
-}
-
-resource "aws_subnet" "public" {
-  count                   = 3
-  vpc_id                  = aws_vpc.prod.id
-  cidr_block              = local.public_cidrs[count.index]
-  availability_zone       = local.prod_azs[count.index]
-  map_public_ip_on_launch = false
-  tags                    = merge(local.tags, { Name = "apex-prod-public-${count.index}", Tier = "public" })
-}
-
-resource "aws_subnet" "app" {
-  count             = 3
-  vpc_id            = aws_vpc.prod.id
-  cidr_block        = local.app_cidrs[count.index]
-  availability_zone = local.prod_azs[count.index]
-  tags              = merge(local.tags, { Name = "apex-prod-app-${count.index}", Tier = "app" })
-}
-
-resource "aws_subnet" "data" {
-  count             = 3
-  vpc_id            = aws_vpc.prod.id
-  cidr_block        = local.data_cidrs[count.index]
-  availability_zone = local.prod_azs[count.index]
-  tags              = merge(local.tags, { Name = "apex-prod-data-${count.index}", Tier = "data" })
-}
-
-resource "aws_route_table" "public" {
-  vpc_id = aws_vpc.prod.id
-  tags   = merge(local.tags, { Name = "apex-prod-public" })
-}
-
-resource "aws_route" "public_default" {
-  route_table_id         = aws_route_table.public.id
-  destination_cidr_block = "0.0.0.0/0"
-  gateway_id             = aws_internet_gateway.prod.id
-}
-
 resource "aws_route_table" "data" {
   vpc_id = aws_vpc.prod.id
-  tags   = merge(local.tags, { Name = "apex-prod-data" })
+  tags   = { Name = "apex-prod-data", Tier = "data" }
 }
 
-# 数据子网只去本地数据中心和 Transit Gateway，不设默认路由。
 resource "aws_route" "data_to_onprem" {
   route_table_id         = aws_route_table.data.id
   destination_cidr_block = var.onprem_cidr
   transit_gateway_id     = aws_ec2_transit_gateway.prod.id
-}
-
-resource "aws_route_table_association" "data" {
-  count          = 3
-  subnet_id      = aws_subnet.data[count.index].id
-  route_table_id = aws_route_table.data.id
-}
-
-resource "aws_route_table_association" "public" {
-  count          = 3
-  subnet_id      = aws_subnet.public[count.index].id
-  route_table_id = aws_route_table.public.id
-}
-
-resource "aws_route_table" "app" {
-  vpc_id = aws_vpc.prod.id
-  tags   = merge(local.tags, { Name = "apex-prod-app" })
-}
-
-# 应用子网的默认路由进 Transit Gateway，由检查 VPC 做检查。这里没有互联网网关。
-resource "aws_route" "app_default" {
-  route_table_id         = aws_route_table.app.id
-  destination_cidr_block = "0.0.0.0/0"
-  transit_gateway_id     = aws_ec2_transit_gateway.prod.id
-}
-
-resource "aws_route_table_association" "app" {
-  count          = 3
-  subnet_id      = aws_subnet.app[count.index].id
-  route_table_id = aws_route_table.app.id
-}
-
-resource "aws_security_group" "app" {
-  name        = "apex-prod-app"
-  description = "Application pods"
-  vpc_id      = aws_vpc.prod.id
-  tags        = merge(local.tags, { Name = "apex-prod-app", Tier = "app" })
-}
-
-resource "aws_security_group" "endpoints" {
-  name        = "apex-prod-endpoints"
-  description = "Interface endpoints from application and data subnets"
-  vpc_id      = aws_vpc.prod.id
-
-  ingress {
-    description = "TLS from private subnets"
-    from_port   = 443
-    to_port     = 443
-    protocol    = "tcp"
-    cidr_blocks = ["10.20.16.0/20", "10.20.32.0/22"]
-  }
-
-  tags = merge(local.tags, { Name = "apex-prod-endpoints" })
 }
 
 resource "aws_vpc_endpoint" "s3" {
@@ -342,283 +90,40 @@ resource "aws_vpc_endpoint" "s3" {
   service_name      = "com.amazonaws.us-east-1.s3"
   vpc_endpoint_type = "Gateway"
   route_table_ids   = [aws_route_table.data.id, aws_route_table.app.id]
-  tags              = merge(local.tags, { Name = "apex-prod-s3" })
-}
-
-resource "aws_vpc_endpoint" "kms" {
-  vpc_id              = aws_vpc.prod.id
-  service_name        = "com.amazonaws.us-east-1.kms"
-  vpc_endpoint_type   = "Interface"
-  subnet_ids          = aws_subnet.data[*].id
-  private_dns_enabled = true
-  security_group_ids  = [aws_security_group.endpoints.id]
-  tags                = merge(local.tags, { Name = "apex-prod-kms" })
 }
 ```
 
-应用子网的默认路由下一跳是生产 Transit Gateway，出站和跨 VPC 流量进入检查 VPC。数据子网没有默认路由。端点安全组只接受应用网段 `10.20.16.0/20` 和数据网段 `10.20.32.0/22` 的 443。
+**出口。** 从应用子网发起的外网连接出现在防火墙日志中；从数据子网发起的外网连接超时，而访问 S3 成功。两条专线和 VPN 的 BGP 会话均为已建立。抽掉其中一条专线后，本地前缀仍从另一条专线到达；两条专线都撤回后，改从 VPN 到达。审计桶里能看到本次变更的 CloudTrail 记录。
 
-专线、网关对等和 VPN 备份：
+此阶段不创建业务桶、数据库和故障转移记录。VPN 未建立时，不拆除本地原有出口。
 
-```hcl
-resource "aws_ec2_transit_gateway" "prod" {
-  description                     = "apex primary"
-  amazon_side_asn                 = 64512
-  default_route_table_association = "enable"
-  default_route_table_propagation = "enable"
-  dns_support                     = "enable"
-  vpn_ecmp_support                = "enable"
-  tags                            = merge(local.tags, { Name = "apex-prod" })
-}
+## 4. 阶段二 · 数据迁移
 
-resource "aws_ec2_transit_gateway" "dr" {
-  provider                        = aws.dr
-  description                     = "apex dr"
-  amazon_side_asn                 = 64513
-  default_route_table_association = "enable"
-  default_route_table_propagation = "enable"
-  tags                            = merge(local.tags, { Name = "apex-dr", Environment = "dr" })
-}
+**目标。** 试点数据完成校验之前，生产读写仍留在本地。校验通过后，非结构化数据进入 S3，交易库进入 RDS，遗留服务器由弹性灾难恢复持续复制，备份计划开始覆盖已打标签的资源。
 
-resource "aws_ec2_transit_gateway_vpc_attachment" "prod" {
-  subnet_ids         = aws_subnet.app[*].id
-  transit_gateway_id = aws_ec2_transit_gateway.prod.id
-  vpc_id             = aws_vpc.prod.id
-  tags               = merge(local.tags, { Name = "apex-prod" })
-}
+**入口。** 阶段一出口已满足。DataSync 代理已部署在本地，并经专线注册到迁移用的 VPC 端点。源端已分成文档、支付和其他前缀。MySQL 版本在 DMS 支持列表内，binlog 格式为 `ROW`，需要持续复制的表都有主键。
 
-resource "aws_ec2_transit_gateway_peering_attachment" "prod_to_dr" {
-  peer_account_id         = var.dr_account_id
-  peer_region             = var.dr_region
-  peer_transit_gateway_id = aws_ec2_transit_gateway.dr.id
-  transit_gateway_id      = aws_ec2_transit_gateway.prod.id
-  tags                    = merge(local.tags, { Name = "apex-prod-to-dr" })
-}
+**表 4** 阶段二任务
 
-resource "aws_dx_gateway" "apex" {
-  name            = "apex-dxgw"
-  amazon_side_asn = 64514
-}
 
-resource "aws_dx_gateway_association" "prod" {
-  dx_gateway_id         = aws_dx_gateway.apex.id
-  associated_gateway_id = aws_ec2_transit_gateway.prod.id
-  allowed_prefixes      = ["10.20.0.0/16", "10.30.0.0/16"]
-}
+| 编号  | 任务                 | 完成时的状态                                                                                         |
+| --- | ------------------ | ---------------------------------------------------------------------------------------------- |
+| 2.1 | 文档桶、支付桶及两只灾备副本桶    | 创建时启用版本控制和 Object Lock，阻止公共访问。文档桶默认密钥为 `apex-data`，支付桶默认密钥为 `apex-pci`。默认保留期先不设置               |
+| 2.2 | 生命周期，源桶和副本桶各一份     | 业务对象写入 `documents/`。文档按 30 天、90 天、365 天转换存储类，7 年到期删除；非当前版本 90 天删除。日志账户里的审计对象在 90 天内保持 Standard |
+| 2.3 | 跨区域复制和 15 分钟复制时间控制 | 复制 KMS 对象，删除标记不复制。复制角色只有源桶读取、目标桶复制、源密钥 `kms:Decrypt`、副本密钥 `kms:Encrypt`                        |
+| 2.4 | 落地桶和 DataSync 试点   | 任务校验模式为只校验已传输文件。落地桶允许 DataSync 写入，生产桶不直接接收代理流量                                                 |
+| 2.5 | 完整性核对              | DataSync 执行结果为成功且失败文件数为 0；试点清单中的抽样 SHA-256 一致                                                  |
+| 2.6 | DMS 全量加载和持续复制      | 端点从 Secrets Manager 取口令，TLS 模式为 `verify-full`。复制延迟进入秒级后才安排停写窗口                                 |
+| 2.7 | RDS 交易库            | 数据子网、Multi-AZ、io2、加密密钥 `apex-pci`、不公开、自动备份保留 35 天。IOPS 按迁前测得的高峰写入，不使用默认值                       |
+| 2.8 | EKS、ECR 复制、弹性灾难恢复  | 两个区域都有集群；灾备节点组约为生产期望容量的 20%。镜像推送后复制到灾备区域。遗留服务器持续复制到灾备区域的暂存卷                                    |
+| 2.9 | 备份计划和保管库策略         | 带 `Backup=daily` 的资源进入计划。备份账户的保管库策略允许生产账户复制进来。锁定仍处在 7 天宽限期                                     |
 
-resource "aws_dx_gateway_association" "dr" {
-  dx_gateway_id         = aws_dx_gateway.apex.id
-  associated_gateway_id = aws_ec2_transit_gateway.dr.id
-  allowed_prefixes      = ["10.40.0.0/16"]
-}
 
-resource "aws_dx_transit_virtual_interface" "primary" {
-  connection_id    = var.dx_connection_id
-  dx_gateway_id    = aws_dx_gateway.apex.id
-  name             = "apex-transit-vif"
-  vlan             = var.dx_vlan
-  address_family   = "ipv4"
-  bgp_asn          = var.onprem_bgp_asn
-  customer_address = var.dx_customer_address
-  amazon_address   = var.dx_amazon_address
-  mtu              = 1500
-}
-
-resource "aws_customer_gateway" "onprem" {
-  bgp_asn    = var.onprem_bgp_asn
-  ip_address = var.onprem_vpn_ip
-  type       = "ipsec.1"
-  tags       = merge(local.tags, { Name = "apex-onprem" })
-}
-
-resource "aws_vpn_connection" "backup" {
-  customer_gateway_id                     = aws_customer_gateway.onprem.id
-  transit_gateway_id                      = aws_ec2_transit_gateway.prod.id
-  type                                    = "ipsec.1"
-  static_routes_only                      = false
-  tunnel1_phase1_encryption_algorithms    = ["AES256"]
-  tunnel1_phase1_integrity_algorithms     = ["SHA2-256"]
-  tunnel1_ike_versions                    = ["ikev2"]
-  tags                                    = merge(local.tags, { Name = "apex-vpn-backup" })
-}
-```
-
-`var.dx_vlan`、`var.dx_customer_address` 和 `var.dx_amazon_address` 来自专线交付单。第二台 Direct Connect 以同一组资源再声明一次，VLAN 和互联地址不同，形成双链路。检查 VPC 使用单独的 `/16`，其 Transit Gateway 挂载把设备模式设为 `enable`，让同一条流的来回都经过 Network Firewall。
-
-入口流量和故障转移记录：
+文档桶的生命周期和复制规则是这一阶段的核心配置。支付桶使用同一时间表和 `apex-pci` 的副本密钥。副本桶必须带上相同的生命周期，否则灾备副本会一直留在 Standard。
 
 ```hcl
-resource "aws_security_group" "alb" {
-  name        = "apex-prod-alb"
-  description = "Client TLS to the application load balancer"
-  vpc_id      = aws_vpc.prod.id
-
-  ingress {
-    description = "TLS from clients"
-    from_port   = 443
-    to_port     = 443
-    protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
-
-  egress {
-    description = "To application subnets"
-    from_port   = 8080
-    to_port     = 8080
-    protocol    = "tcp"
-    cidr_blocks = ["10.20.16.0/20"]
-  }
-
-  tags = merge(local.tags, { Name = "apex-prod-alb" })
-}
-
-resource "aws_lb" "prod" {
-  name               = "apex-prod"
-  load_balancer_type = "application"
-  internal           = false
-  security_groups    = [aws_security_group.alb.id]
-  subnets            = aws_subnet.public[*].id
-  tags               = local.tags
-}
-
-resource "aws_lb_target_group" "app" {
-  name        = "apex-prod-app"
-  port        = 8080
-  protocol    = "HTTP"
-  target_type = "ip"
-  vpc_id      = aws_vpc.prod.id
-  health_check {
-    path                = "/healthz"
-    healthy_threshold   = 2
-    unhealthy_threshold = 2
-    interval            = 15
-  }
-}
-
-resource "aws_lb_listener" "https" {
-  load_balancer_arn = aws_lb.prod.arn
-  port              = 443
-  protocol          = "HTTPS"
-  ssl_policy        = "ELBSecurityPolicy-TLS13-1-3-2021-06"
-  certificate_arn   = var.acm_certificate_arn
-
-  default_action {
-    type             = "forward"
-    target_group_arn = aws_lb_target_group.app.arn
-  }
-}
-
-resource "aws_route53_health_check" "prod" {
-  fqdn              = aws_lb.prod.dns_name
-  port              = 443
-  type              = "HTTPS"
-  resource_path     = "/healthz"
-  failure_threshold = 3
-  request_interval  = 10
-  tags              = merge(local.tags, { Name = "apex-prod" })
-}
-
-resource "aws_route53_record" "primary" {
-  zone_id        = aws_route53_zone.public.zone_id
-  name           = "app.apex.example.com"
-  type           = "A"
-  set_identifier = "us-east-1"
-
-  failover_routing_policy { type = "PRIMARY" }
-
-  alias {
-    name                   = aws_lb.prod.dns_name
-    zone_id                = aws_lb.prod.zone_id
-    evaluate_target_health = true
-  }
-
-  health_check_id = aws_route53_health_check.prod.id
-}
-
-resource "aws_vpc_security_group_ingress_rule" "app_from_alb" {
-  security_group_id            = aws_security_group.app.id
-  referenced_security_group_id = aws_security_group.alb.id
-  ip_protocol                  = "tcp"
-  from_port                    = 8080
-  to_port                      = 8080
-  description                  = "Application port from the load balancer"
-}
-
-resource "aws_route53_record" "secondary" {
-  zone_id        = aws_route53_zone.public.zone_id
-  name           = "app.apex.example.com"
-  type           = "A"
-  set_identifier = "us-west-2"
-
-  failover_routing_policy { type = "SECONDARY" }
-
-  alias {
-    name                   = aws_lb.dr.dns_name
-    zone_id                = aws_lb.dr.zone_id
-    evaluate_target_health = true
-  }
-}
-```
-
-灾备区域用同一套 VPC 模块，网段换成 `10.40.0.0/16`，提供者换成 `aws.dr`，负载均衡器资源名为 `aws_lb.dr`。公有托管区 `apex.example.com` 放在网络账户。应用负载均衡器只终结 TLS，业务 Pod 留在应用子网。
-
-### 3.2 阶段二 · 数据迁移
-
-**目标。** 本地非结构化数据进入 S3，本地 MySQL 进入 RDS，两边都先做完整性核对，再打开持续复制和自动备份。试点数据集没有核对通过之前，生产读写仍留在本地。
-
-**入口。** 阶段一出口已满足。迁移用的 DataSync 代理已经部署在本地，并能通过专线访问迁移用的 VPC 端点。源端已按前缀完成数据分类。
-
-| 编号 | 任务 | 完成时的状态 |
-| --- | --- | --- |
-| 2.1 | 生产桶与灾备桶：版本控制、默认加密、阻止公共访问 | 两个桶都拒绝未加密上传的后续策略基础已经具备 |
-| 2.2 | 生命周期 | 交易文档按 30 天、90 天、365 天换存储类，7 年后删除。非当前版本 90 天删除 |
-| 2.3 | 跨区域复制和 15 分钟复制时间控制 | 删除标记不复制。复制延迟指标可在 CloudWatch 查看 |
-| 2.4 | DataSync 试点 | 任务校验模式为只校验已传输文件，执行结果里失败文件数为 0 |
-| 2.5 | 校验和抽查 | 源端 SHA-256 清单与 S3 对象校验和一致 |
-| 2.6 | DMS 全量加载加持续复制 | 交易库只读副本延迟进入秒级后，才允许计划停写窗口 |
-| 2.7 | 备份计划和保管库锁定 | 带 `Backup=daily` 的资源被选中。保管库有 7 天可调整的锁定宽限期 |
-
-**出口。** 试点前缀的 DataSync 执行状态为 `SUCCESS`，校验状态为成功，抽样对象的校验和一致。复制时间控制规则为 `Enabled`。备份计划的选择条件能选中试点库和试点卷。
-
-密钥在本阶段就要用。`apex-data`、`apex-pci`、`apex-audit` 以及 `apex-data` 的灾备副本按阶段三的定义先创建，桶和库再引用它们。生命周期里的 `audit/` 前缀是应用自己的访问记录。CloudTrail 不进这个桶，它写入日志账户里启用了 Object Lock 的审计桶。
-
-对象桶、生命周期和复制：
-
-```hcl
-resource "aws_s3_bucket" "data" {
-  bucket = local.data_bucket
-  tags = merge(local.tags, {
-    DataClassification = "confidential"
-    Compliance         = "pci-gdpr"
-  })
-}
-
-resource "aws_s3_bucket_versioning" "data" {
-  bucket = aws_s3_bucket.data.id
-  versioning_configuration { status = "Enabled" }
-}
-
-resource "aws_s3_bucket_server_side_encryption_configuration" "data" {
-  bucket = aws_s3_bucket.data.id
-  rule {
-    apply_server_side_encryption_by_default {
-      sse_algorithm     = "aws:kms"
-      kms_master_key_id = aws_kms_key.data.arn
-    }
-    bucket_key_enabled = true
-  }
-}
-
-resource "aws_s3_bucket_public_access_block" "data" {
-  bucket                  = aws_s3_bucket.data.id
-  block_public_acls       = true
-  block_public_policy     = true
-  ignore_public_acls      = true
-  restrict_public_buckets = true
-}
-
-resource "aws_s3_bucket_lifecycle_configuration" "data" {
-  bucket = aws_s3_bucket.data.id
+resource "aws_s3_bucket_lifecycle_configuration" "docs" {
+  bucket = aws_s3_bucket.docs.id
 
   rule {
     id     = "financial-documents"
@@ -638,92 +143,17 @@ resource "aws_s3_bucket_lifecycle_configuration" "data" {
       storage_class = "DEEP_ARCHIVE"
     }
     expiration { days = 2555 }
-
     noncurrent_version_expiration { noncurrent_days = 90 }
   }
-
-  rule {
-    id     = "audit-objects"
-    status = "Enabled"
-    filter { prefix = "audit/" }
-
-    transition {
-      days          = 90
-      storage_class = "GLACIER_IR"
-    }
-    transition {
-      days          = 365
-      storage_class = "DEEP_ARCHIVE"
-    }
-  }
 }
 
-resource "aws_s3_bucket" "replica" {
-  provider = aws.dr
-  bucket   = local.dr_bucket
-  tags     = merge(local.tags, { Environment = "dr" })
-}
-
-resource "aws_s3_bucket_versioning" "replica" {
-  provider = aws.dr
-  bucket   = aws_s3_bucket.replica.id
-  versioning_configuration { status = "Enabled" }
-}
-
-resource "aws_iam_role" "replication" {
-  name = "apex-s3-replication"
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect    = "Allow"
-      Principal = { Service = "s3.amazonaws.com" }
-      Action    = "sts:AssumeRole"
-    }]
-  })
-}
-
-resource "aws_iam_role_policy" "replication" {
-  name = "apex-s3-replication"
-  role = aws_iam_role.replication.id
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Effect   = "Allow"
-        Action   = ["s3:GetReplicationConfiguration", "s3:ListBucket"]
-        Resource = aws_s3_bucket.data.arn
-      },
-      {
-        Effect   = "Allow"
-        Action   = ["s3:GetObjectVersionForReplication", "s3:GetObjectVersionAcl", "s3:GetObjectVersionTagging"]
-        Resource = "${aws_s3_bucket.data.arn}/*"
-      },
-      {
-        Effect   = "Allow"
-        Action   = ["s3:ReplicateObject", "s3:ReplicateTags"]
-        Resource = "${aws_s3_bucket.replica.arn}/*"
-      },
-      {
-        Effect   = "Allow"
-        Action   = ["kms:Decrypt", "kms:GenerateDataKey"]
-        Resource = [aws_kms_key.data.arn, aws_kms_replica_key.data.arn]
-      }
-    ]
-  })
-}
-
-resource "aws_s3_bucket_replication_configuration" "data" {
-  bucket = aws_s3_bucket.data.id
+resource "aws_s3_bucket_replication_configuration" "docs" {
+  bucket = aws_s3_bucket.docs.id
   role   = aws_iam_role.replication.arn
-  depends_on = [
-    aws_s3_bucket_versioning.data,
-    aws_s3_bucket_versioning.replica,
-  ]
 
   rule {
-    id       = "financial-objects"
-    status   = "Enabled"
-    priority = 1
+    id     = "financial-objects"
+    status = "Enabled"
     filter { prefix = "" }
 
     delete_marker_replication { status = "Disabled" }
@@ -733,7 +163,7 @@ resource "aws_s3_bucket_replication_configuration" "data" {
     }
 
     destination {
-      bucket        = aws_s3_bucket.replica.arn
+      bucket        = aws_s3_bucket.docs_replica.arn
       storage_class = "STANDARD"
 
       encryption_configuration {
@@ -754,238 +184,61 @@ resource "aws_s3_bucket_replication_configuration" "data" {
 }
 ```
 
-DataSync 只先跑试点前缀。`verify_mode = "ONLY_FILES_TRANSFERRED"` 让每个已传输文件都做校验。代理通过专线注册，任务不经过公网。
+30 天、90 天、365 天的间隔满足各存储类的最短计费天数，Deep Archive 只存放不参与 1 小时恢复的历史对象。删除标记不复制，灾备桶不会跟着源桶做删除；误删靠版本控制和备份恢复。
+
+DataSync 的 `verify_mode` 取 `ONLY_FILES_TRANSFERRED`。试点核对使用切走前在本地生成的清单，抽样不超过 100 个文件，不在迁移窗口重算已经变化的文件，也不把整个前缀重新下载一遍。试点前缀从落地桶复制到生产桶之后，生产读写仍不切换。
+
+交易库的切换顺序固定为：停止应用写入，等待 CDC 延迟到 0，核对行数和关键表校验值，把应用指向 RDS，停止 DMS 任务。切走后的一周内本地库保持只读，应用配置可以指回本地。跨区域只读副本在 DMS 停止、RDS 自动备份确认开启之后创建。应用正式使用 RDS 后改为 IAM 数据库认证；迁移期间 DMS 继续使用 Secrets Manager，因为本地 MySQL 不支持这套认证。
+
+备份在这一阶段开始，但保管库锁定要等恢复试验。计划分三条：
+
+
+| 规则   | 资源          | 去向                     |
+| ---- | ----------- | ---------------------- |
+| 连续备份 | RDS、S3      | 主区域保管库，35 天内可恢复到任意时间点  |
+| 每日备份 | EBS、RDS、EKS | 复制到灾备区域保管库             |
+| 每月备份 | 全部受保护资源     | 复制到备份账户，保留期与 7 年文档期限对齐 |
+
+
+每日规则关联 `AWSBackupServiceRolePolicyForBackup`，S3 另加 `AWSBackupServiceRolePolicyForS3Backup`。跨账户复制除了角色权限，还要在目标保管库上允许生产账户 `backup:CopyIntoBackupVault`。宽限期内用试点库做一次时间点恢复，确认可恢复之后再让 7 天倒计时结束。最大保留天数与文档 7 年期限一致，避免锁定天数和生命周期天数互相冲突。
+
+Object Lock 在创建桶时启用，默认保留期在试点核对通过后写入。试点期间对象还没有保留期，错误数据可以删除。核对通过后，审计桶使用合规模式；文档桶和支付桶使用治理模式，绕过权限只给备份账户中的紧急角色。
+
+**出口。** 试点执行状态为 `SUCCESS`，抽样校验一致，复制时间控制规则为 `Enabled`。带标签的试点库和试点卷已被备份计划选中，并在宽限期内完成一次恢复。全量数据尚未切换写入端。此阶段结束只说明试点完整，RPO 和 RTO 的达标判定留到阶段四。
+
+试点校验不一致时，写入端保持在本地。落地桶中的对象不对外提供服务。
+
+带宽也是出口条件的一部分。试点任务要记录实际传输速率，再用全量数据体积估算专线占用时间。估算超过变更窗口时，先缩小批次或提高专线带宽，再排期切走。
+
+## 5. 阶段三 · 安全集成
+
+**目标。** 把第二部分的身份、最小权限和网络边界落到可以检查的配置上。未加密、公共访问和过宽安全组会被 Config 标出。高严重度发现项能通知到人；只有明确允许隔离的实例才会被自动改组。
+
+**入口。** 阶段二的试点桶、试点库和备份计划已经存在。审计桶的 CloudTrail 记录连续、摘要校验通过。
+
+**表 5** 阶段三任务
+
+
+| 编号  | 任务                         | 完成时的状态                                                                                         |
+| --- | -------------------------- | ---------------------------------------------------------------------------------------------- |
+| 3.1 | Identity Center 权限集        | 平台管理员、数据库管理员、安全审计员、备份操作员、开发人员五类角色与第二部分的权限范围一致。全员 MFA；平台管理员和数据库管理员使用 FIDO2。不创建长期访问密钥            |
+| 3.2 | 应用角色                       | 每个应用一个 EKS Pod Identity 角色。支付角色只能对支付桶执行 `GetObject` 和 `PutObject`，密钥权限只有 `apex-pci` 的解密和生成数据密钥 |
+| 3.3 | 生产桶策略                      | 拒绝非 TLS；拒绝缺少 VPC 端点的访问；拒绝端点不匹配的访问。复制角色和备份角色为例外。部署流水线从应用子网经 S3 端点执行后续变更                         |
+| 3.4 | 数据层安全组和防火墙收紧               | 3306 只接受应用安全组。阶段一为迁移临时放行的本地数据库规则，在 DMS 停止后删除                                                   |
+| 3.5 | Config 托管规则                | 加密、公共访问、多区域跟踪、安全组四类规则为启用。安全组规则的授权 TCP 端口包含 443                                                 |
+| 3.6 | GuardDuty、Security Hub 和告警 | 两个区域都有检测器。严重度大于或等于 7 的发现项发到安全通知主题                                                              |
+| 3.7 | 隔离                         | 函数只处理带 `Quarantine=allowed` 标签的实例。EKS 节点、RDS、防火墙和 Transit Gateway 附着只告警                        |
+
+
+支付桶的传输加密是桶策略里最核心的一条。端点限制不放进同一段条件：请求没有 `aws:SourceVpce` 时，单独的 `StringNotEquals` 不会成立，拒绝语句不会执行。因此端点控制分成两条拒绝，一条处理条件键缺失，一条处理端点 ID 错误，再把复制角色和备份角色排除在外。第一份桶策略可以在 VPC 之外创建，之后的修改从应用子网的构建节点发起，避免部署角色被自己的策略锁在桶外。
 
 ```hcl
-resource "aws_datasync_location_nfs" "onprem" {
-  server_hostname = var.onprem_nfs_host
-  subdirectory    = "/data/apex"
-
-  on_prem_config {
-    agent_arns = [var.datasync_agent_arn]
-  }
-}
-
-resource "aws_datasync_location_s3" "landing" {
-  s3_bucket_arn = aws_s3_bucket.data.arn
-  subdirectory  = "/documents/pilot/"
-
-  s3_config {
-    bucket_access_role_arn = aws_iam_role.datasync.arn
-  }
-}
-
-resource "aws_datasync_task" "pilot" {
-  name                     = "apex-documents-pilot"
-  source_location_arn      = aws_datasync_location_nfs.onprem.arn
-  destination_location_arn = aws_datasync_location_s3.landing.arn
-
-  options {
-    verify_mode = "ONLY_FILES_TRANSFERRED"
-    transfer_mode = "CHANGED"
-    overwrite_mode = "ALWAYS"
-    log_level      = "TRANSFER"
-    posix_permissions = "NONE"
-    uid               = "NONE"
-    gid               = "NONE"
-  }
-
-  excludes {
-    filter_type = "SIMPLE_PATTERN"
-    value       = "*.tmp"
-  }
-}
-```
-
-试点执行后的核对命令。第一步看 DataSync 自己的校验结果，第二步用源端事先生成的 SHA-256 清单抽查 S3。清单在切走之前于本地只读生成，不在迁移窗口里重新计算已经变化的文件。
-
-```bash
-EXEC=$(aws datasync start-task-execution \
-  --task-arn "$TASK_ARN" \
-  --query TaskExecutionArn \
-  --output text)
-
-aws datasync describe-task-execution \
-  --task-execution-arn "$EXEC" \
-  --query '{Status:Status,Result:Result,Transferred:FilesTransferred}'
-
-# pilot-sha256.txt 是切走前生成的抽样清单，每行 "<sha256>  <relative-path>"。
-# 比较重新下载后的摘要。S3 返回的 ChecksumSHA256 是 Base64，而且 DataSync 不一定写入该字段。
-while read -r sum path; do
-  remote=$(aws s3 cp "s3://${DATA_BUCKET}/documents/pilot/${path}" - | sha256sum | awk '{print $1}')
-  [ "$remote" = "$sum" ] || echo "MISMATCH ${path}"
-done < pilot-sha256.txt
-```
-
-交易库用 DMS 做全量加载和持续复制。源端是本地 MySQL，目标是主区域的 RDS。口令变量标记为敏感，值从 Secrets Manager 取出后再传给 Terraform。
-
-```hcl
-resource "aws_dms_endpoint" "source" {
-  endpoint_id   = "apex-onprem-mysql"
-  endpoint_type = "source"
-  engine_name   = "mysql"
-  server_name   = var.onprem_mysql_host
-  port          = 3306
-  username      = var.onprem_mysql_user
-  password      = var.onprem_mysql_password
-  ssl_mode      = "verify-full"
-}
-
-resource "aws_dms_endpoint" "target" {
-  endpoint_id   = "apex-rds-mysql"
-  endpoint_type = "target"
-  engine_name   = "mysql"
-  server_name   = aws_db_instance.trade.address
-  port          = 3306
-  username      = var.rds_admin_user
-  password      = var.rds_admin_password
-  ssl_mode      = "verify-full"
-}
-
-resource "aws_dms_replication_task" "trade" {
-  replication_task_id      = "apex-mysql-to-rds"
-  migration_type           = "full-load-and-cdc"
-  replication_instance_arn = aws_dms_replication_instance.main.replication_instance_arn
-  source_endpoint_arn      = aws_dms_endpoint.source.endpoint_arn
-  target_endpoint_arn      = aws_dms_endpoint.target.endpoint_arn
-  table_mappings = jsonencode({
-    rules = [{
-      rule-type = "selection"
-      rule-id   = "1"
-      rule-name = "trade-schema"
-      object-locator = {
-        schema-name = "trade"
-        table-name  = "%"
-      }
-      rule-action = "include"
-    }]
-  })
-}
-```
-
-RDS 实例本身在数据子网，Multi-AZ，存储类型 `io2`，存储加密使用 `apex-pci` 密钥，备份保留期至少 35 天，以便和下面的连续备份对齐。跨区域只读副本在灾备区域创建，供阶段四提升。
-
-备份按标签纳管。保管库锁定先给 7 天宽限期，宽限期内做一次恢复试验，再让锁定生效。最小保留 35 天，覆盖误删后的时间点恢复。
-
-```hcl
-resource "aws_backup_vault" "prod" {
-  name        = "apex-prod"
-  kms_key_arn = aws_kms_key.data.arn
-  tags        = local.tags
-}
-
-resource "aws_backup_vault" "dr" {
-  provider    = aws.dr
-  name        = "apex-dr"
-  kms_key_arn = aws_kms_replica_key.data.arn
-  tags        = merge(local.tags, { Environment = "dr" })
-}
-
-resource "aws_backup_vault_lock_configuration" "prod" {
-  backup_vault_name   = aws_backup_vault.prod.name
-  changeable_for_days = 7
-  min_retention_days  = 35
-  max_retention_days  = 2555
-}
-
-resource "aws_backup_plan" "daily" {
-  name = "apex-daily"
-
-  rule {
-    rule_name         = "daily-with-cross-region-copy"
-    target_vault_name = aws_backup_vault.prod.name
-    schedule          = "cron(0 8 * * ? *)"
-
-    lifecycle { delete_after = 35 }
-
-    copy_action {
-      destination_vault_arn = aws_backup_vault.dr.arn
-      lifecycle { delete_after = 90 }
-    }
-  }
-}
-
-resource "aws_backup_selection" "tagged" {
-  name         = "apex-tagged-daily"
-  iam_role_arn = aws_iam_role.backup.arn
-  plan_id      = aws_backup_plan.daily.id
-
-  selection_tag {
-    type  = "STRINGEQUALS"
-    key   = "Backup"
-    value = "daily"
-  }
-}
-
-resource "aws_iam_role" "backup" {
-  name = "apex-backup"
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect    = "Allow"
-      Principal = { Service = "backup.amazonaws.com" }
-      Action    = "sts:AssumeRole"
-    }]
-  })
-}
-
-resource "aws_iam_role_policy_attachment" "backup" {
-  role       = aws_iam_role.backup.name
-  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSBackupServiceRolePolicyForBackup"
-}
-```
-
-连续备份在 RDS 和 S3 上另加一条 `enable_continuous_backup = true` 的规则，恢复点窗口 35 天。每月长期副本写入备份账户的保管库，那只保管库使用合规模式锁定，生产账户管理员不能提前删除。
-
-### 3.3 阶段三 · 安全集成
-
-**目标。** 把第二部分的身份、加密和网络边界，以及第三部分的合规检查和告警链，落到可以评估的资源上。此阶段结束时，未加密、公共访问和缺少日志的配置会被 Config 标出，高严重度发现项会隔离涉事实例。
-
-**入口。** 阶段二的试点桶、试点库和备份计划已经存在。日志账户里的审计桶已启用 Object Lock，保留期覆盖审计策略。
-
-| 编号 | 任务 | 完成时的状态 |
-| --- | --- | --- |
-| 3.1 | 三把多区域密钥及灾备副本 | 自动轮换开启。复制角色只拥有解密和生成数据密钥的权限 |
-| 3.2 | 支付应用角色 | 只能对 `apps/payments/*` 做 GetObject 和 PutObject，并且必须使用 `apex-pci` |
-| 3.3 | 桶策略 | 拒绝非 TLS、拒绝不经 S3 端点的访问、拒绝未使用指定密钥的上传 |
-| 3.4 | 数据层安全组 | 3306 只接受应用安全组。不写 `0.0.0.0/0` |
-| 3.5 | 组织级 CloudTrail | 多区域、日志文件验证、写入审计桶并用 `apex-audit` 加密 |
-| 3.6 | Config 托管规则 | 加密、公共访问、日志、安全组四类规则为启用 |
-| 3.7 | GuardDuty 与隔离函数 | 严重度大于或等于 7 的实例发现项会替换安全组并通知 |
-
-**出口。** 账户级阻止公共访问为开启。对生产桶的 HTTP 请求返回拒绝。CloudTrail 最新日志在审计桶中可见，且摘要验证通过。上述 Config 规则的状态为 `ACTIVE`。用一条测试发现项可以把测试实例移入隔离安全组，且不影响备份保管库。
-
-密钥：
-
-```hcl
-resource "aws_kms_key" "data" {
-  description             = "Apex general data"
-  enable_key_rotation     = true
-  deletion_window_in_days = 30
-  multi_region            = true
-  tags                    = merge(local.tags, { Name = "apex-data" })
-}
-
 resource "aws_kms_key" "pci" {
   description             = "Apex cardholder and trade data"
   enable_key_rotation     = true
   deletion_window_in_days = 30
   multi_region            = true
-  tags                    = merge(local.tags, { Name = "apex-pci", Compliance = "pci" })
-}
-
-resource "aws_kms_key" "audit" {
-  description             = "Apex audit logs"
-  enable_key_rotation     = true
-  deletion_window_in_days = 30
-  multi_region            = true
-  tags                    = merge(local.tags, { Name = "apex-audit" })
-}
-
-resource "aws_kms_replica_key" "data" {
-  provider        = aws.dr
-  description     = "Apex general data replica"
-  primary_key_arn = aws_kms_key.data.arn
+  tags                    = { Name = "apex-pci", Compliance = "pci" }
 }
 
 resource "aws_kms_replica_key" "pci" {
@@ -994,526 +247,95 @@ resource "aws_kms_replica_key" "pci" {
   primary_key_arn = aws_kms_key.pci.arn
 }
 
-resource "aws_kms_alias" "pci" {
-  name          = "alias/apex-pci"
-  target_key_id = aws_kms_key.pci.key_id
-}
-```
-
-支付应用角色。人员权限集不在这份片段里授予 `s3:*`。分析师那条拒绝规则放在权限集中，资源形态与第二节的示意相同。
-
-```hcl
-resource "aws_iam_role" "payments" {
-  name = "apex-app-payments"
-  assume_role_policy = jsonencode({
+resource "aws_s3_bucket_policy" "pay" {
+  bucket = aws_s3_bucket.pay.id
+  policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
-      Effect    = "Allow"
-      Principal = { Service = "pods.eks.amazonaws.com" }
-      Action    = ["sts:AssumeRole", "sts:TagSession"]
+      Sid       = "DenyInsecureTransport"
+      Effect    = "Deny"
+      Principal = "*"
+      Action    = "s3:*"
+      Resource  = [aws_s3_bucket.pay.arn, "${aws_s3_bucket.pay.arn}/*"]
+      Condition = { Bool = { "aws:SecureTransport" = "false" } }
     }]
   })
 }
-
-resource "aws_iam_role_policy" "payments" {
-  name = "apex-app-payments"
-  role = aws_iam_role.payments.id
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Sid      = "ListOwnPrefix"
-        Effect   = "Allow"
-        Action   = ["s3:ListBucket"]
-        Resource = aws_s3_bucket.data.arn
-        Condition = {
-          StringLike = { "s3:prefix" = ["apps/payments/*"] }
-        }
-      },
-      {
-        Sid      = "ObjectReadWrite"
-        Effect   = "Allow"
-        Action   = ["s3:GetObject", "s3:PutObject"]
-        Resource = "${aws_s3_bucket.data.arn}/apps/payments/*"
-      },
-      {
-        Sid      = "UsePciKey"
-        Effect   = "Allow"
-        Action   = ["kms:Decrypt", "kms:GenerateDataKey"]
-        Resource = aws_kms_key.pci.arn
-      }
-    ]
-  })
-}
 ```
 
-桶策略把 TLS、端点和密钥三件事写成拒绝。端点 ID 来自阶段一的网关端点。
+数据库安全组只引用应用安全组，不写 `0.0.0.0/0`。隔离安全组只保留到 SSM 端点的 443，供事后查看，不保留原来的业务端口。
 
-```hcl
-resource "aws_s3_bucket_policy" "data" {
-  bucket = aws_s3_bucket.data.id
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Sid       = "DenyInsecureTransport"
-        Effect    = "Deny"
-        Principal = "*"
-        Action    = "s3:*"
-        Resource  = [aws_s3_bucket.data.arn, "${aws_s3_bucket.data.arn}/*"]
-        Condition = { Bool = { "aws:SecureTransport" = "false" } }
-      },
-      {
-        Sid       = "DenyOutsideVpcEndpoint"
-        Effect    = "Deny"
-        Principal = "*"
-        Action    = "s3:*"
-        Resource  = [aws_s3_bucket.data.arn, "${aws_s3_bucket.data.arn}/*"]
-        Condition = {
-          StringNotEquals = {
-            "aws:sourceVpce"   = aws_vpc_endpoint.s3.id
-            "aws:PrincipalArn" = [
-              aws_iam_role.replication.arn,
-              aws_iam_role.backup.arn,
-            ]
-          }
-        }
-      },
-      {
-        Sid       = "DenyWrongEncryption"
-        Effect    = "Deny"
-        Principal = "*"
-        Action    = "s3:PutObject"
-        Resource  = "${aws_s3_bucket.data.arn}/*"
-        Condition = {
-          StringNotEquals = { "s3:x-amz-server-side-encryption" = "aws:kms" }
-        }
-      },
-      {
-        Sid       = "DenyUnapprovedKmsKey"
-        Effect    = "Deny"
-        Principal = "*"
-        Action    = "s3:PutObject"
-        Resource  = "${aws_s3_bucket.data.arn}/*"
-        Condition = {
-          StringNotEquals = {
-            "s3:x-amz-server-side-encryption-aws-kms-key-id" = [
-              aws_kms_key.data.arn,
-              aws_kms_key.pci.arn,
-            ]
-          }
-        }
-      }
-    ]
-  })
-}
+Config 先以检测模式运行不少于 5 个工作日，覆盖一个完整业务周，再作为阶段四的发布门禁。一天的观察窗口看不到周切批处理带来的合规波动。
 
-resource "aws_security_group" "db" {
-  name        = "apex-prod-db"
-  description = "MySQL from the application security group only"
-  vpc_id      = aws_vpc.prod.id
+**出口。** 账户级阻止公共访问为开启。对生产桶的 HTTP 请求被拒绝。CloudTrail 最新日志在审计桶中可见，摘要校验通过。表中的 Config 规则状态为 `ACTIVE`，负载均衡器的 443 不被安全组规则误报。用一台带 `Quarantine=allowed` 标签的测试实例可以触发隔离，EKS 节点的安全组保持不变。
 
-  ingress {
-    description     = "MySQL from application pods"
-    from_port       = 3306
-    to_port         = 3306
-    protocol        = "tcp"
-    security_groups = [aws_security_group.app.id]
-  }
+框架中的合规检查落到这些控制上：GDPR 的最小权限和到期删除对应权限集、分桶和 7 年生命周期；PCI 的持卡人数据边界对应 `apex-pci`、数据子网和无公网数据库；HIPAA 与金融审计要求对应审计桶的合规锁定、CloudTrail 校验和 7 年保留。
 
-  tags = merge(local.tags, { Name = "apex-prod-db", Tier = "data" })
-}
+## 6. 阶段四 · 灾难恢复与测试
 
-resource "aws_security_group" "isolation" {
-  name        = "apex-isolation"
-  description = "Quarantine. Security operations subnet only"
-  vpc_id      = aws_vpc.prod.id
+**目标。** 用一次可计时的演练确认区域切换落在 RTO 1 小时和 RPO 15 分钟之内。演练提升专用副本，不提升承接生产复制的那只只读副本。
 
-  ingress {
-    description = "SSM from the security operations prefix"
-    from_port   = 443
-    to_port     = 443
-    protocol    = "tcp"
-    cidr_blocks = [var.security_ops_cidr]
-  }
+**入口。** 阶段三出口已满足，Config 没有未关闭的不合规项。灾备区域已经有：文档桶和支付桶的副本、交易库的跨区域只读副本、一只只用于演练的只读副本、ECR 镜像，以及按 20% 容量运行的 EKS 集群。Route 53 的 PRIMARY 和 SECONDARY 记录此时才创建，分别指向两个区域的负载均衡器，并开启目标健康检查。
 
-  egress {
-    description = "SSM interface endpoints inside the production VPC"
-    from_port   = 443
-    to_port     = 443
-    protocol    = "tcp"
-    cidr_blocks = ["10.20.0.0/16"]
-  }
-
-  tags = merge(local.tags, { Name = "apex-isolation" })
-}
-```
-
-端点拒绝同时放过复制角色和备份角色，否则跨区域复制和 AWS Backup 读不到生产桶。其余主体必须来自阶段一的 S3 网关端点。DataSync 因此先写入迁移窗口专用桶，核对后再复制进生产桶。没有携带加密请求头的上传仍由桶的默认加密补上 `apex-data`。显式指定 SSE-S3，或指定这两把密钥以外的 KMS 密钥，会被拒绝。审计桶不套用这条端点拒绝，否则 CloudTrail 无法投递。
-
-组织级跟踪和配置记录器创建在管理账户，日志落到日志账户的审计桶。审计桶在创建时就打开 Object Lock。
-
-```hcl
-resource "aws_cloudtrail" "org" {
-  name                          = "apex-org"
-  s3_bucket_name                = local.audit_bucket
-  is_organization_trail         = true
-  is_multi_region_trail         = true
-  enable_log_file_validation    = true
-  include_global_service_events = true
-  kms_key_id                    = aws_kms_key.audit.arn
-  enable_logging                = true
-
-  event_selector {
-    read_write_type           = "All"
-    include_management_events = true
-  }
-}
-
-resource "aws_config_configuration_recorder" "prod" {
-  name     = "apex-prod"
-  role_arn = aws_iam_role.config.arn
-
-  recording_group {
-    all_supported                 = true
-    include_global_resource_types = true
-  }
-}
-
-resource "aws_config_delivery_channel" "prod" {
-  name           = "apex-prod"
-  s3_bucket_name = local.audit_bucket
-  depends_on     = [aws_config_configuration_recorder.prod]
-}
-
-resource "aws_config_configuration_recorder_status" "prod" {
-  name       = aws_config_configuration_recorder.prod.name
-  is_enabled = true
-  depends_on = [aws_config_delivery_channel.prod]
-}
-
-locals {
-  config_rules = {
-    s3-encryption = "S3_BUCKET_SERVER_SIDE_ENCRYPTION_ENABLED"
-    s3-public     = "S3_BUCKET_PUBLIC_READ_PROHIBITED"
-    ebs-encryption = "ENCRYPTED_VOLUMES"
-    rds-encryption = "RDS_STORAGE_ENCRYPTED"
-    cloudtrail    = "MULTI_REGION_CLOUD_TRAIL_ENABLED"
-    security-group = "VPC_SG_OPEN_ONLY_TO_AUTHORIZED_PORTS"
-  }
-}
-
-resource "aws_config_config_rule" "managed" {
-  for_each = local.config_rules
-  name     = "apex-${each.key}"
-
-  source {
-    owner             = "AWS"
-    source_identifier = each.value
-  }
-
-  depends_on = [aws_config_configuration_recorder_status.prod]
-}
-```
-
-GuardDuty 在生产和灾备账户各启用一个检测器。隔离函数只替换实例的安全组，保留安全运维网段上的 443，便于事后连上去看，而不保留原来的业务入站规则。
-
-```hcl
-resource "aws_guardduty_detector" "prod" {
-  enable = true
-  tags   = local.tags
-}
-
-resource "aws_cloudwatch_event_rule" "guardduty_high" {
-  name = "apex-guardduty-high"
-  event_pattern = jsonencode({
-    source        = ["aws.guardduty"]
-    "detail-type" = ["GuardDuty Finding"]
-    detail        = { severity = [{ numeric = [">=", 7] }] }
-  })
-}
-
-resource "aws_cloudwatch_event_target" "isolate" {
-  rule      = aws_cloudwatch_event_rule.guardduty_high.name
-  target_id = "isolate"
-  arn       = aws_lambda_function.isolate.arn
-}
-
-resource "aws_iam_role" "isolate" {
-  name = "apex-isolate"
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect    = "Allow"
-      Principal = { Service = "lambda.amazonaws.com" }
-      Action    = "sts:AssumeRole"
-    }]
-  })
-}
-
-resource "aws_iam_role_policy" "isolate" {
-  name = "apex-isolate"
-  role = aws_iam_role.isolate.id
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Sid      = "QuarantineInstance"
-        Effect   = "Allow"
-        Action   = ["ec2:ModifyInstanceAttribute"]
-        Resource = "*"
-      },
-      {
-        Sid      = "Notify"
-        Effect   = "Allow"
-        Action   = ["sns:Publish"]
-        Resource = var.security_alert_topic_arn
-      }
-    ]
-  })
-}
-
-resource "aws_lambda_function" "isolate" {
-  function_name    = "apex-isolate-instance"
-  role             = aws_iam_role.isolate.arn
-  runtime          = "python3.12"
-  handler          = "isolate.handler"
-  filename         = "isolate.zip"
-  source_code_hash = filebase64sha256("isolate.zip")
-
-  environment {
-    variables = {
-      ISOLATION_SG_ID = aws_security_group.isolation.id
-      ALERT_TOPIC_ARN = var.security_alert_topic_arn
-    }
-  }
-}
-
-resource "aws_lambda_permission" "guardduty" {
-  statement_id  = "AllowEventBridge"
-  action        = "lambda:InvokeFunction"
-  function_name = aws_lambda_function.isolate.function_name
-  principal     = "events.amazonaws.com"
-  source_arn    = aws_cloudwatch_event_rule.guardduty_high.arn
-}
-```
-
-`isolate.zip` 里只有下面这个处理函数。
-
-```python
-import os
-import boto3
-
-ec2 = boto3.client("ec2")
-sns = boto3.client("sns")
+**表 6** 阶段四任务
 
 
-def handler(event, _context):
-    detail = event.get("detail", {})
-    instance_id = (
-        detail.get("resource", {})
-        .get("instanceDetails", {})
-        .get("instanceId")
-    )
-    if not instance_id:
-        return {"action": "skipped", "reason": "finding has no instance"}
+| 编号  | 任务       | 完成时的状态                                                       |
+| --- | -------- | ------------------------------------------------------------ |
+| 4.1 | 核对温备     | 复制延迟、副本滞后和灾备节点数都有当前值，并记入变更单                                  |
+| 4.2 | 切换运行手册   | 运行手册接收演练副本标识，提升该副本，等待状态变为 `available`，再把灾备节点组扩到变更单里记录的生产期望容量 |
+| 4.3 | 数据库演练计时  | 记录决定切换、副本可用、节点就绪、灾备负载均衡器 `/healthz` 返回 200 四个时刻              |
+| 4.4 | DNS 演练   | 主区域健康检查失败后，解析落到 SECONDARY。此步骤不调用 `PromoteReadReplica`        |
+| 4.5 | 基准       | 在演练副本上测只读延迟，在基准桶上测单流对象传输。生产只读副本不承接基准流量                       |
+| 4.6 | 弹性灾难恢复演练 | 与数据库演练分开窗口，确认遗留服务器可以从暂存卷启动                                   |
+| 4.7 | 回切条件     | 主区域健康、复制重新建立、演练副本已重建之后，才恢复 DNS 主记录                           |
 
-    ec2.modify_instance_attribute(
-        InstanceId=instance_id,
-        Groups=[os.environ["ISOLATION_SG_ID"]],
-    )
-    sns.publish(
-        TopicArn=os.environ["ALERT_TOPIC_ARN"],
-        Subject="Apex isolation",
-        Message=f"isolated {instance_id} finding {detail.get('id', '')}",
-    )
-    return {"action": "isolated", "instance": instance_id}
-```
 
-函数的环境变量 `ISOLATION_SG_ID` 指向 `aws_security_group.isolation`。执行角色只有 `ec2:ModifyInstanceAttribute` 和向安全通知主题发布消息这两项权限。`ModifyInstanceAttribute` 不支持按实例标签收窄资源，所以函数只处理发现项里已经带有实例 ID 的事件。
+RPO 取切换决定时刻之前 15 分钟内的最大复制延迟：对象看 `ReplicationLatency`，数据库看灾备区域只读副本的 `ReplicaLag`。切换动作本身不产生这个数值。
 
-### 3.4 阶段四 · 灾难恢复与测试
-
-**目标。** 用一次可计时的演练确认区域切换能落在 RTO 和 RPO 之内，并留下数据库延迟、对象复制延迟和对象吞吐的基准方法。演练使用专用的演练副本，不提升承接生产流量的那只只读副本。
-
-**入口。** 阶段三出口已满足。灾备区域已经有：与生产桶对应的复制桶、交易库的跨区域只读副本、一份专门用于演练的只读副本、ECR 复制过来的镜像，以及常驻最小节点数的 EKS 集群。Route 53 的 SECONDARY 记录已经指向灾备负载均衡器。
-
-| 编号 | 任务 | 完成时的状态 |
-| --- | --- | --- |
-| 4.1 | 核对温备组件 | 复制延迟、副本滞后、灾备节点数都有当前值 |
-| 4.2 | 部署切换运行手册 | 运行手册能提升指定副本、等待其可用、把灾备节点组扩到演练规模 |
-| 4.3 | 桌面演练后的实切换计时 | 记录决定切换、副本可用、节点就绪、健康检查通过四个时刻 |
-| 4.4 | DNS 演练 | 主区域健康检查失败后，解析落到 SECONDARY。生产副本不被提升 |
-| 4.5 | 基准 | 只读延迟、S3 复制延迟、对象传输速率各有一次记录 |
-| 4.6 | 回切条件 | 主区域健康、复制重新建立、演练副本已重建之后，才把 DNS 主记录恢复 |
-
-**出口。** 演练记录表填完，RPO 和 RTO 两列都有观测值，并且观测值分别小于 15 分钟和 60 分钟。基准命令的输出附在同一次变更记录里。演练副本在演练后重建，生产只读副本的 `ReplicaLag` 回到个位数秒。
-
-生产切换的顺序是：确认主区域确实不可用，提升灾备只读副本，等待实例可用，把灾备节点组从温备规模扩到承接流量的规模，确认 `/healthz` 通过。DNS 由阶段一的健康检查自动从 PRIMARY 落到 SECONDARY。健康检查没有跟上时，运行手册的最后一步才显式修改记录。演练时把 `DrDbInstanceId` 设为演练副本的标识，不设为生产副本的标识。
-
-```hcl
-resource "aws_ssm_document" "failover" {
-  provider        = aws.dr
-  name            = "Apex-Regional-Failover"
-  document_type   = "Automation"
-  document_format = "JSON"
-
-  # 使用原文 JSON，整数参数 {{ DesiredSize }} 不加引号。jsonencode 会把它变成字符串，EKS 不接受。
-  content = <<-JSON
-    {
-      "schemaVersion": "0.3",
-      "description": "Promote a designated read replica and scale the warm EKS node group.",
-      "assumeRole": "{{ AutomationAssumeRole }}",
-      "parameters": {
-        "AutomationAssumeRole": { "type": "String" },
-        "DrDbInstanceId": { "type": "String", "description": "Drill or production replica identifier" },
-        "ClusterName": { "type": "String" },
-        "NodegroupName": { "type": "String" },
-        "DesiredSize": { "type": "Integer", "default": 6 }
-      },
-      "mainSteps": [
-        {
-          "name": "PromoteReplica",
-          "action": "aws:executeAwsApi",
-          "nextStep": "WaitUntilAvailable",
-          "inputs": {
-            "Service": "rds",
-            "Api": "PromoteReadReplica",
-            "DBInstanceIdentifier": "{{ DrDbInstanceId }}"
-          }
-        },
-        {
-          "name": "WaitUntilAvailable",
-          "action": "aws:waitForAwsResourceProperty",
-          "nextStep": "ScaleNodegroup",
-          "inputs": {
-            "Service": "rds",
-            "Api": "DescribeDBInstances",
-            "DBInstanceIdentifier": "{{ DrDbInstanceId }}",
-            "PropertySelector": "$.DBInstances[0].DBInstanceStatus",
-            "DesiredValues": ["available"]
-          }
-        },
-        {
-          "name": "ScaleNodegroup",
-          "action": "aws:executeAwsApi",
-          "isEnd": true,
-          "inputs": {
-            "Service": "eks",
-            "Api": "UpdateNodegroupConfig",
-            "name": "{{ ClusterName }}",
-            "nodegroupName": "{{ NodegroupName }}",
-            "scalingConfig": { "desiredSize": {{ DesiredSize }} }
-          }
-        }
-      ]
-    }
-  JSON
-}
-```
-
-计时在启动运行手册的同一台运维主机上完成。四个时刻都取这台主机的时钟，避免用不同服务控制台的显示时间拼 RTO。
+运行手册拒绝生产副本标识。演练脚本在调用前先做一次比对，避免把生产复制链路提升掉。
 
 ```bash
-#!/usr/bin/env bash
-set -euo pipefail
-
-DRILL_DB="${DRILL_DB:?set the drill replica id}"
-START=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-echo "decide ${START}"
-
-EXEC_ID=$(aws ssm start-automation-execution \
-  --region us-west-2 \
-  --document-name Apex-Regional-Failover \
-  --parameters "AutomationAssumeRole=${FAILOVER_ROLE},DrDbInstanceId=${DRILL_DB},ClusterName=apex-dr,NodegroupName=apps,DesiredSize=6" \
-  --query AutomationExecutionId \
-  --output text)
-
-STATUS=InProgress
-for _ in $(seq 1 60); do
-  STATUS=$(aws ssm get-automation-execution \
-    --region us-west-2 \
-    --automation-execution-id "$EXEC_ID" \
-    --query AutomationExecution.AutomationExecutionStatus \
-    --output text)
-  case "$STATUS" in
-    Success|Failed|TimedOut|Cancelled) break ;;
-  esac
-  sleep 30
-done
-END=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-echo "runbook ${STATUS} finished ${END}"
-
-curl --fail --silent --show-error --max-time 10 \
-  "https://app.apex.example.com/healthz"
-echo "health $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+if [ "$DRILL_DB" = "$PROD_REPLICA" ]; then
+  echo "refusing to promote the production replica" >&2
+  exit 1
+fi
 ```
 
-RPO 不靠这次切换来“测出来”，而靠切换前已经持续记录的滞后。对象看 `ReplicationLatency`，数据库看 `ReplicaLag`。取切换决定时刻之前 15 分钟内的最大值。
+数据库演练的健康检查直接请求灾备负载均衡器的地址。生产域名 `app.apex.example.com` 在 DNS 演练之外仍指向主区域，用它判断灾备是否恢复会得到错误的通过。
 
-```bash
-END=$(python3 -c 'from datetime import datetime, timezone; print(datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')
-START=$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc)-timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ"))')
+只读基准使用 sysbench 的只读场景，库名 `bench`，打在演练副本上。对象基准向基准桶上传一个 256 MB 对象，记录单流速率，并与阶段二试点测得的专线速率比较。这个测试表示迁移窗口的单流带宽，不表示 S3 按前缀扩展后的上限。Deep Archive 中的历史对象不参与本次恢复计时。
 
-aws cloudwatch get-metric-statistics \
-  --namespace AWS/S3 \
-  --metric-name ReplicationLatency \
-  --dimensions Name=SourceBucket,Value="$DATA_BUCKET" \
-               Name=DestinationBucket,Value="$DR_BUCKET" \
-               Name=RuleId,Value=financial-objects \
-  --start-time "$START" --end-time "$END" \
-  --period 60 --statistics Maximum
+**表 7** 验收
 
-aws cloudwatch get-metric-statistics \
-  --namespace AWS/RDS \
-  --metric-name ReplicaLag \
-  --dimensions Name=DBInstanceIdentifier,Value="$PROD_REPLICA" \
-  --start-time "$START" --end-time "$END" \
-  --period 60 --statistics Maximum \
-  --region us-west-2
-```
 
-吞吐和只读延迟在应用子网的基准主机上跑，使用基准库和基准桶，不写入交易前缀。只读测试打在灾备只读副本上，避免给主库增加额外写入。
+| 指标                          | 目标                 | 观测  | 判定     |
+| --------------------------- | ------------------ | --- | ------ |
+| S3 `ReplicationLatency` 最大值 | < 15 分钟            | /   | 通过或未通过 |
+| 生产只读副本 `ReplicaLag` 最大值     | < 5 分钟             | /   | 通过或未通过 |
+| 决定切换到灾备 `/healthz` 返回 200   | < 60 分钟            | /   | 通过或未通过 |
+| DNS 从 PRIMARY 切到 SECONDARY  | 健康检查失败后解析变为灾备负载均衡器 | /   | 通过或未通过 |
+| 运行手册最终状态                    | `Success`          | /   | 通过或未通过 |
+| sysbench 只读平均延迟             | 与交易高峰的只读预算比较       | /   | 记录     |
+| 256 MB 对象上传速率               | 与迁移窗口的带宽预算比较       | /   | 记录     |
 
-```bash
-sysbench oltp_read_only \
-  --db-driver=mysql \
-  --mysql-host="$PROD_REPLICA" \
-  --mysql-user=bench \
-  --mysql-db=bench \
-  --tables=8 \
-  --table-size=100000 \
-  --threads=16 \
-  --time=60 \
-  run
 
-dd if=/dev/urandom of=/tmp/bench-256mb.bin bs=1m count=256
-aws s3 cp /tmp/bench-256mb.bin "s3://${BENCH_BUCKET}/bench-256mb.bin" \
-  --region us-east-1
-```
+观测列在演练时填写，计划里不预填数字。弹性灾难恢复的启动时间单独记录，目标与第二部分一致，为 45 分钟以内，不和数据库演练挤在同一个窗口。
 
-验收时把观测值填进下表。目标列来自架构设计，观测列在演练当时填写。本文不预填观测值。
+回切要同时满足：主区域负载均衡器连续健康，交易主库可写，灾备到主区域的复制已重新初始化，演练副本已删除并重建，当次记录已填写。回切使用同一张时间记录表，另选变更窗口，不在演练当天完成。
 
-| 指标 | 目标 | 观测 | 判定 |
-| --- | --- | --- | --- |
-| S3 `ReplicationLatency` 最大值 | < 15 分钟 |  | 通过或未通过 |
-| 生产只读副本 `ReplicaLag` 最大值 | < 5 分钟 |  | 通过或未通过 |
-| 从决定切换到 `/healthz` 成功 | < 60 分钟 |  | 通过或未通过 |
-| 运行手册最终状态 | `Success` |  | 通过或未通过 |
-| sysbench 只读平均延迟 | 记录，并与交易高峰的只读预算比较 |  | 记录在案 |
-| 256 MB 对象上传速率 | 记录，并与迁移窗口的带宽预算比较 |  | 记录在案 |
+**出口。** 表 8 的 RPO 和 RTO 行都有观测值，并且分别小于 15 分钟和 60 分钟。演练副本已重建，生产只读副本的 `ReplicaLag` 回到个位数秒。
 
-DNS 演练与数据库演练分开做。DNS 演练只把主区域负载均衡器的健康检查打失败，确认解析变为灾备负载均衡器的地址，然后恢复健康检查。这一步不调用 `PromoteReadReplica`。数据库演练只提升演练副本。两次都做完，才算覆盖了“流量切换”和“数据提升”。
+## 7. 阶段依赖与回退
 
-回切条件同时满足才执行：主区域负载均衡器连续健康；交易主库可写；灾备到主区域的复制已按回切方案重新初始化；演练副本已删除并重建；当次演练记录已经填写。回切是反向运行同一份时间记录，不在演练当天下午顺手做完。
+**表 8** 依赖与停止条件
 
-## 4. 阶段依赖与回退
 
-| 阶段 | 依赖 | 本阶段失败时怎么停 |
-| --- | --- | --- |
-| 一 | 账户和专线交付 | 不创建数据资源。VPN 未建立就不得撤掉本地出口 |
-| 二 | 阶段一的端点和路由 | 校验不一致就保持本地为写入端。已传入的试点对象留在试点前缀，不对外提供服务 |
-| 三 | 阶段二的桶和库 | 桶策略收紧前先确认 DataSync 已改走专用桶。Config 规则先用检测模式观察一天，再当成发布门禁 |
-| 四 | 阶段三的日志和密钥副本 | 运行手册拒绝接受生产副本标识作为演练参数。演练中断时，DNS 主记录保持 PRIMARY，直到健康检查自己恢复 |
+| 阶段  | 依赖                     | 失败时如何停止                                                                 |
+| --- | ---------------------- | ----------------------------------------------------------------------- |
+| 一   | 账户、两条专线、地址和 ASN 不冲突    | 不创建业务数据。VPN 未建立时不拆除本地出口。应用子网出网测试失败时不进入阶段二                               |
+| 二   | 阶段一的端点、防火墙放行和密钥        | 校验不一致时写入端保持在本地。DMS 延迟未进入秒级时不安排停写。专线速率撑不满变更窗口时不排全量切走                     |
+| 三   | 阶段二的桶、库和已停止的 DMS       | 先让 DataSync 改走落地桶，再给生产桶加上端点拒绝。Config 观察满一个业务周之前，不把它当作阶段四的门禁             |
+| 四   | 阶段三无未关闭的不合规项，灾备副本和镜像已在 | 演练参数与生产副本标识相同则拒绝执行。演练中断时 DNS 主记录保持 PRIMARY。检测链异常时暂停隔离函数，保留 GuardDuty 告警 |
 
-发布门禁是阶段三的 Config 规则：存在不合规资源时，不进入阶段四的实切换。检测链本身的失败，处理方式是暂停隔离函数，保留 GuardDuty 检测，避免误隔离把演练主机也圈进去。
+
